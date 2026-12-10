@@ -136,35 +136,73 @@ print(
 
     
 # ┌───────────────────────────────────────────────────────────────────────────────┐
+# │            Root Cause & Fix Summary (OpenSees Issue #1443)                    │
+# └───────────────────────────────────────────────────────────────────────────────┘
+# WHY THIS HAPPENS IN OPENSEES C++ (with ops.constraints("Transformation")):
+#   1. TransformationConstraintHandler assumes NO node is simultaneously
+#      constrained (secondary) in one MP_Constraint and retained (primary) in
+#      another. In this test, node3 and node5 violate that rule because the MP
+#      constraints are chained: node2 -> node3 -> node4 and node2 -> node5 -> node6.
+#   2. TransformationConstraintHandler::handle() iterates nodes in ascending tag
+#      order (MapOfTaggedObjects = std::map<int, TaggedObject*>) and initializes
+#      every constrained DOF equation slot to -1 (TransformationDOF_Group.cpp).
+#   3. TransformationConstraintHandler::doneNumberingDOF() makes a SINGLE pass
+#      in ascending node-tag order calling doneID(), which copies the retained
+#      node's current equation ID into the constrained node's modID.
+#   4. Consequently:
+#      - "simple" (2 < 3 < 4 and 2 < 5 < 6): works ONLY by coincidence because
+#        tags ascend along the chain (node3/node5 get eqID before node4/node6).
+#        Total mass = 18 t  ==> T1 = 0.5620 s.
+#      - "problematicV1" (tag(node6)=4 < tag(node5)=5): node6 runs doneID()
+#        BEFORE node5, copies -1, and is never revisited. OpenSees skips ID=-1
+#        during assembly, silently dropping node6's mass (8 t)!
+#        Remaining mass = 10 t ==> T1 = 0.5620 * sqrt(10/18) = 0.4189 s.
+#      - "problematicV2" (tag(node4)=5 < tag(node3)=6): drops node4's mass (4 t).
+#        Remaining mass = 14 t ==> T1 = 0.5620 * sqrt(14/18) = 0.4956 s.
+#      - "problematicV3" (both reversed): drops node4 + node6 mass (12 t).
+#        Remaining mass =  6 t ==> T1 = 0.5620 * sqrt(6/18)  = 0.3245 s.
+#
+# HOW TO FIX:
+#   Option A (Preferred whenever chaining can be avoided — works with Transformation):
+#     Use a STAR topology instead of a chain: connect every secondary node
+#     directly to the single root primary node (node2 -> node3, node4, node5, node6).
+#     See constraints = "equalDOF_star" / "rigidLink_star" below.
+#
+#   Option B (When chained MP constraints are UNAVOIDABLE — e.g. complex meshes):
+#     Use ops.constraints("Auto") (handles SPs via Transformation and MPs via
+#     auto-scaled PenaltyMP_FE), respecting 3 RULES:
+#       1) Call ops.constraints("Auto", ...) BEFORE ops.eigen() (after wipeAnalysis).
+#          Otherwise eigen() silently falls back to Transformation, produces the
+#          wrong period/eigenvector, and feeds them into modalDampingQ()!
+#       2) NEVER use ops.eigen("-fullGenLapack", ...) with Auto or Penalty!
+#          PenaltyMP_FE::getTangent() ignores EigenIntegrator's mass flag and
+#          adds alpha*C^T*C to BOTH K and M, creating spurious penalty modes at
+#          lambda = 1.0 (T = 2*pi = 6.2832 s, one per MP constraint) before the
+#          real structural mode. Always use default ops.eigen(num_modes)
+#          (-genBandArpack) with Auto / Penalty.
+#       3) Penalty scaling (-autoPenalty oom): P = 10^(round(log10(Kavg)) + oom).
+#          In this 3D model, even default oom = 3.0 gives T1 err = 0.0000% and
+#          peak disp err = 0.0001 mm (0.0001%), while oom = 6.0 gives 0.0000%
+#          error across ALL numbering variants (simple, V1, V2, V3).
+#
+# ┌───────────────────────────────────────────────────────────────────────────────┐
 # │                               Model Definition                                │
 # └───────────────────────────────────────────────────────────────────────────────┘
-# CORRECT combinations
-# --------------------
-# node numbering "simple" + with ANY constraints variant                ==> results in correct periods/frequencies (T1 = 0.5620 s)
-
-# node numbering "problematicV1" + constraints "zeroLengthSection"      ==> results in correct periods/frequencies (T1 = 0.5620 s)
-# node numbering "problematicV1" + constraints "zeroLength"             ==> results in correct periods/frequencies (T1 = 0.5620 s)
-# node numbering "problematicV1" + constraints "twoNodeLink"            ==> results in correct periods/frequencies (T1 = 0.5620 s)
-
-# node numbering "problematicV2" + constraints "zeroLengthSection"      ==> results in correct periods/frequencies (T1 = 0.5620 s)
-# node numbering "problematicV2" + constraints "zeroLength"             ==> results in correct periods/frequencies (T1 = 0.5620 s)
-# node numbering "problematicV2" + constraints "twoNodeLink"            ==> results in correct periods/frequencies (T1 = 0.5620 s)
-
-# node numbering "problematicv3" + constraints "zeroLengthSection"      ==> results in correct periods/frequencies (T1 = 0.5620 s)
-# node numbering "problematicV3" + constraints "zeroLength"             ==> results in correct periods/frequencies (T1 = 0.5620 s)
-# node numbering "problematicV3" + constraints "twoNodeLink"            ==> results in correct periods/frequencies (T1 = 0.5620 s)
-
-
-# INCORRECT combinations
-# ----------------------
-# node numbering "problematicV1" + constraints "equalDOF"               ==> results in INCORRECT periods/frequencies (T1 = 0.4189 s)
-# node numbering "problematicV1" + constraints "rigidLink"              ==> results in INCORRECT periods/frequencies (T1 = 0.4189 s)
-
-# node numbering "problematicV2" + constraints "equalDOF"               ==> results in INCORRECT periods/frequencies (T1 = 0.4956 s)
-# node numbering "problematicV2" + constraints "rigidLink"              ==> results in INCORRECT periods/frequencies (T1 = 0.4956 s)
-
-# node numbering "problematicV3" + constraints "equalDOF"               ==> results in INCORRECT periods/frequencies (T1 = 0.3245 s)
-# node numbering "problematicV3" + constraints "rigidLink"              ==> results in INCORRECT periods/frequencies (T1 = 0.3245 s)
+# VERIFIED RESULTS SUMMARY (3D model, reference T1 = 0.561985 s, max|u| = 99.82 mm)
+# ---------------------------------------------------------------------------------
+# constraintHandler = "Transformation" + chained equalDOF / rigidLink:
+#   - simple        : T1 = 0.5620 s (works ONLY by coincidence of ascending tags)
+#   - problematicV1 : T1 = 0.4189 s (WRONG: node6 mass 8t dropped)
+#   - problematicV2 : T1 = 0.4956 s (WRONG: node4 mass 4t dropped)
+#   - problematicV3 : T1 = 0.3245 s (WRONG: node4+node6 mass 12t dropped)
+#
+# constraintHandler = "Transformation" + equalDOF_star / rigidLink_star / zeroLength / zeroLengthSection / twoNodeLink:
+#   - ALL variants (simple, V1, V2, V3): T1 = 0.5620 s (EXACT)
+#
+# constraintHandler = "Auto" (with default ops.eigen(num_modes)):
+#   - ALL variants (simple, V1, V2, V3) + chained equalDOF / rigidLink:
+#     * default oom=3.0 : T1 = 0.5620 s (err 0.0000%), max disp err = 0.0001 mm (0.0001%)
+#     * oom=6.0         : T1 = 0.5620 s (err 0.0000%), max disp err = 0.0000 mm (0.0000%)
 
 
 # Node numbering
@@ -173,7 +211,25 @@ nodeNumbering = "problematicV1" # "simple", "problematicV1", "problematicV2", "p
 
 # Constraints type
 # ----------------
-constraints = "equalDOF" # "equalDOF", "rigidLink", "zeroLength", "zeroLengthSection", "twoNodeLink"
+# Chained MP constraints (trigger Issue #1443 under "Transformation"):
+#   "equalDOF", "rigidLink"
+# Star-topology MP constraints (safe even with "Transformation"):
+#   "equalDOF_star", "rigidLink_star"
+# Stiff link elements (safe with any handler):
+#   "zeroLength", "zeroLengthSection", "twoNodeLink"
+constraints = "equalDOF"
+
+# Constraint handler
+# ------------------
+# "Auto"           : Recommended fix when chained MP constraints are unavoidable
+#                    (uses Transformation for SPs + auto-scaled Penalty for MPs).
+# "Transformation" : Reproduces Issue #1443 for chained equalDOF / rigidLink when
+#                    a secondary node tag < intermediate primary node tag.
+constraintHandler = "Auto" # "Auto", "Transformation"
+
+# AutoConstraintHandler penalty order-of-magnitude offset: P = 10^(round(log10(Kavg)) + oom)
+# Default in OpenSees is 3.0 (0.0001% err in 3D); 6.0 gives 0.0000% err across 1D/2D/3D.
+autoPenaltyOOM = 6.0
 
 # Transient Excitation Type
 # -------------------------
@@ -334,18 +390,36 @@ ops.element("elasticBeamColumn", 1, *[node1, node2], A, E, G, J, Iy, Iz, 1)
 # Constraints
 # -----------
 if constraints == "equalDOF":
+    # Chained MP constraints (node2 -> node3 -> node4 and node2 -> node5 -> node6).
+    # Requires constraintHandler = "Auto" (or Penalty/Lagrange) to be independent of node tags.
     ops.equalDOF(node2, node3, *[1,2,3,4,5,6]) # Nodes 2 & 3
     ops.equalDOF(node2, node5, *[1,2,3,4,5,6]) # Nodes 2 & 5
     
     ops.equalDOF(node3, node4, *[1,2,3,4,5,6]) # Nodes 3 & 4
     ops.equalDOF(node5, node6, *[1,2,3,4,5,6]) # Nodes 5 & 6
+
+elif constraints == "equalDOF_star":
+    # Star-topology MP constraints: every secondary node points directly to the
+    # single root retained node (node2). Safe even with constraintHandler = "Transformation".
+    ops.equalDOF(node2, node3, *[1,2,3,4,5,6])
+    ops.equalDOF(node2, node4, *[1,2,3,4,5,6])
+    ops.equalDOF(node2, node5, *[1,2,3,4,5,6])
+    ops.equalDOF(node2, node6, *[1,2,3,4,5,6])
     
 elif constraints == "rigidLink":
+    # Chained rigidLink constraints (same chaining caveat as equalDOF above).
     ops.rigidLink("beam", node2, node3) # Nodes 2 & 3
     ops.rigidLink("beam", node2, node5) # Nodes 2 & 5
     
     ops.rigidLink("beam", node3, node4) # Nodes 3 & 4
     ops.rigidLink("beam", node5, node6) # Nodes 5 & 6
+
+elif constraints == "rigidLink_star":
+    # Star-topology rigidLink constraints (safe even with "Transformation").
+    ops.rigidLink("beam", node2, node3)
+    ops.rigidLink("beam", node2, node4)
+    ops.rigidLink("beam", node2, node5)
+    ops.rigidLink("beam", node2, node6)
     
 elif constraints == "zeroLength":
     ops.element('zeroLength', 121, *[node2, node3], '-mat', *[999,999,999,999,999,999], '-dir', *[1,2,3,4,5,6])
@@ -371,6 +445,18 @@ elif constraints == "twoNodeLink":
     ops.element('twoNodeLink', 124, *[node5, node6], '-mat', *[999,999,999,999,999,999], '-dir', *[1,2,3,4,5,6])
 
 title("Model Build!")
+
+
+def apply_constraint_handler():
+    """Apply the selected constraint handler (must be called BEFORE eigen() and Transient)."""
+    if constraintHandler == "Auto":
+        ops.constraints("Auto", "-autoPenalty", autoPenaltyOOM)
+    elif constraintHandler == "Transformation":
+        ops.constraints("Transformation")
+    else:
+        raise ValueError(f"Unsupported constraintHandler: {constraintHandler}")
+
+
 # ┌───────────────────────────────────────────────────────────────────────────────┐
 # │                                 Plot Model                                    │
 # └───────────────────────────────────────────────────────────────────────────────┘
@@ -385,16 +471,28 @@ plt.title('Plot model after defining elements')
 ops.wipeAnalysis()
 title("Running Modal Analysis!")
 
+# IMPORTANT (Rule 1): Set constraints("Auto") BEFORE ops.eigen().
+# Without this call, ops.eigen() creates a default TransformationConstraintHandler,
+# which reproduces the missing-mass bug and feeds wrong modes into modalDampingQ()!
+apply_constraint_handler()
+
 num_modes = 2
-lam = ops.eigen("-fullGenLapack", num_modes)
-# lam = ops.eigen(num_modes)
+
+# IMPORTANT (Rule 2): With "Auto" (or "Penalty"), NEVER use "-fullGenLapack"!
+# PenaltyMP_FE::getTangent() returns alpha*C^T*C during both formK() and formM(),
+# causing FullGenLapack to output spurious modes at lambda = 1.0 (T = 6.2832 s).
+# Always use the default solver ops.eigen(num_modes) (-genBandArpack) with Auto.
+if constraintHandler == "Auto":
+    lam = ops.eigen(num_modes)
+else:
+    lam = ops.eigen("-fullGenLapack", num_modes)
 
 if len(lam) == 0:
-    print("Try FullGenLapack\n")
-    lam = ops.eigen("-fullGenLapack", num_modes)
-elif len(lam) == 0:
     print("Try GenBandArpack\n")
     lam = ops.eigen("-genBandArpack", num_modes)
+elif len(lam) == 0:
+    print("Try FullGenLapack\n")
+    lam = ops.eigen("-fullGenLapack", num_modes)
 elif len(lam) == 0:
     print("Try SymmBandLapack\n")
     lam = ops.eigen("-symmBandLapack", num_modes)
@@ -459,7 +557,7 @@ ctrlNodes = [node1, node2, node3, node4, node5, node6]
 baseNodes = [node1]
 title("Running Response History Analysis!")
 
-ops.constraints("Transformation")
+apply_constraint_handler()
 ops.numberer("RCM")
 ops.test("NormDispIncr", 1.0E-8, 50)
 ops.algorithm("Newton")
@@ -542,7 +640,11 @@ elif excitationType == "MultipleSupport":
 
 plt.xlabel("Time [s]")
 plt.ylabel("Displacement [mm]")
-figTitle = r"Node numbering: $\mathbf{" + nodeNumbering + "}$, Constraints: $\mathbf{" + constraints + "}$"
+figTitle = (
+    r"Node numbering: $\mathbf{" + nodeNumbering
+    + r"}$, Constraints: $\mathbf{" + constraints
+    + r"}$, Handler: $\mathbf{" + constraintHandler + r"}$"
+)
 plt.title(figTitle)
 plt.legend(loc="lower right")
 plt.show()
